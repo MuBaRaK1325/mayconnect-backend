@@ -422,7 +422,7 @@ const getPaymentPointCreds = (company) => {
   };
 };
 
-async function createPaymentPointAccount(user) {
+async function createPaymentPointAccount(user, kycData = {}) {
   const creds = getPaymentPointCreds(user.company);
 
   console.log(`[PaymentPoint] Creating account for ${user.username}, company: ${user.company}`);
@@ -457,7 +457,20 @@ async function createPaymentPointAccount(user) {
     businessId: creds.businessId
   };
 
- 
+  // v1 PaymentPoint: send bvn/nin directly in createVirtualAccount
+  if (kycData.bvn) {
+    const cleanBvn = String(kycData.bvn).replace(/\D/g, '');
+    if (cleanBvn.length!== 11) {
+      throw new Error('BVN must be exactly 11 digits');
+    }
+    payload.bvn = cleanBvn;
+  } else if (kycData.nin) {
+    const cleanNin = String(kycData.nin).replace(/\D/g, '');
+    if (cleanNin.length!== 11) {
+      throw new Error('NIN must be exactly 11 digits');
+    }
+    payload.nin = cleanNin;
+  }
 
   const headers = {
     'Authorization': `Bearer ${creds.secretKey}`,
@@ -465,7 +478,11 @@ async function createPaymentPointAccount(user) {
     'Content-Type': 'application/json'
   };
 
-  console.log('[PaymentPoint] Sending payload:', JSON.stringify(payload));
+  console.log('[PaymentPoint] Sending payload:', JSON.stringify({
+   ...payload,
+    bvn: payload.bvn? '***' + payload.bvn.slice(-4) : undefined,
+    nin: payload.nin? '***' + payload.nin.slice(-4) : undefined
+  }));
 
   try {
     const { data } = await axios.post(
@@ -2372,31 +2389,24 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // Use Redis in production. This Set is only for single-instance
 const generatingUsers = new Set();
 
-/* ================= DYNAMIC VIRTUAL ACCOUNT GENERATION ================= */
-
-app.post("/api/wallet/create-dva", auth, async (req, res) => {
+app.post('/api/wallet/create-dva', auth, async (req, res) => {
   const userId = req.user.id;
-  const lockKey = String(userId);
+  const lockKey = `gen_dva_${userId}`;
 
   if (generatingUsers.has(lockKey)) {
     return res.status(429).json({
       success: false,
-      error: "Account generation already in progress. Please wait."
+      error: 'Account generation in progress. Please wait 1-2 minutes...'
     });
   }
-
   generatingUsers.add(lockKey);
   setTimeout(() => generatingUsers.delete(lockKey), 90000);
 
   try {
     const user = await getUser(userId);
-
     if (!user) {
       generatingUsers.delete(lockKey);
-      return res.status(404).json({
-        success: false,
-        error: "User not found"
-      });
+      return res.status(404).json({ success: false, error: 'User not found' });
     }
 
     if (user.account_number && user.paymentmethod === "paymentpoint") {
@@ -2414,7 +2424,7 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
       generatingUsers.delete(lockKey);
       return res.status(400).json({
         success: false,
-        error: "Phone number missing or invalid. Update your profile first."
+        error: 'Phone number missing or invalid. Update your profile first.'
       });
     }
 
@@ -2422,7 +2432,7 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
       generatingUsers.delete(lockKey);
       return res.status(400).json({
         success: false,
-        error: "Email missing. Update your profile first."
+        error: 'Email missing. Update your profile first.'
       });
     }
 
@@ -2430,7 +2440,26 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
       generatingUsers.delete(lockKey);
       return res.status(400).json({
         success: false,
-        error: "Company not set for user. Contact support."
+        error: 'Company not set for user. Contact support.'
+      });
+    }
+
+    const { bvn, nin } = req.body;
+
+    if (!bvn &&!nin) {
+      generatingUsers.delete(lockKey);
+      return res.status(422).json({
+        success: false,
+        requireKyc: true,
+        message: 'Valid BVN or NIN is required to generate account'
+      });
+    }
+
+    if ((bvn &&!/^\d{11}$/.test(bvn)) || (nin &&!/^\d{11}$/.test(nin))) {
+      generatingUsers.delete(lockKey);
+      return res.status(422).json({
+        success: false,
+        error: 'BVN/NIN must be 11 digits'
       });
     }
 
@@ -2438,7 +2467,6 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
     await sleep(20000);
 
     const creds = getPaymentPointCreds(user.company);
-
     let attempts = 0;
     const maxAttempts = 3;
     let ppResponse = null;
@@ -2446,29 +2474,21 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
 
     while (attempts < maxAttempts) {
       attempts++;
-
       console.log(`[User ${userId}] PaymentPoint attempt ${attempts}/${maxAttempts}`);
 
       try {
-        ppResponse = await createPaymentPointAccount(user);
-
-        console.log("[DVA Route] PP Response:", JSON.stringify(ppResponse));
+        ppResponse = await createPaymentPointAccount(user, { bvn, nin });
+        console.log('[DVA Route] PP Response:', JSON.stringify(ppResponse));
 
         if (ppResponse.status === "success" && ppResponse.bankAccounts?.length > 0) {
           break;
         }
 
-        if (
-          ppResponse.status === "success" &&
-          (!ppResponse.bankAccounts || ppResponse.bankAccounts.length === 0)
-        ) {
+        if (ppResponse.status === "success" && (!ppResponse.bankAccounts || ppResponse.bankAccounts.length === 0)) {
           const errorString = ppResponse.errors?.join(" ").toLowerCase() || "";
 
-          if (
-            errorString.includes("reserved account") ||
-            errorString.includes("failed to create")
-          ) {
-            console.log("[DVA Route] No accounts yet, waiting 10s for PP provisioning...");
+          if (errorString.includes('reserved account') || errorString.includes('failed to create')) {
+            console.log('[DVA Route] No accounts yet, waiting 10s for PP provisioning...');
             await sleep(10000);
 
             try {
@@ -2476,34 +2496,32 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
                 `${PAYMENTPOINT_BASE}/api/v1/customer?email=${encodeURIComponent(user.email)}`,
                 {
                   headers: {
-                    Authorization: `Bearer ${creds.secretKey}`,
-                    "api-key": creds.apiKey,
-                    "Content-Type": "application/json"
+                    'Authorization': `Bearer ${creds.secretKey}`,
+                    'api-key': creds.apiKey,
+                    'Content-Type': 'application/json'
                   },
                   timeout: 60000
                 }
               );
-
-              console.log("[DVA Route] Refetch response:", JSON.stringify(fetchRes));
+              console.log('[DVA Route] Refetch response:', JSON.stringify(fetchRes));
 
               if (fetchRes.bankAccounts?.length > 0) {
                 ppResponse = fetchRes;
                 break;
               }
             } catch (e) {
-              console.log("[DVA Route] Refetch failed:", e.message);
+              console.log('[DVA Route] Refetch failed:', e.message);
             }
           }
         }
 
-        lastError = ppResponse.errors?.join("; ") || "No accounts returned";
+        lastError = ppResponse.errors?.join("; ") || 'No accounts returned';
 
       } catch (err) {
         console.error(`[User ${userId}] Attempt ${attempts} failed:`, err.message);
-
         lastError = err.message;
 
-        if (err.message.includes("Phone")) {
+        if (err.message.includes('BVN') || err.message.includes('NIN') || err.message.includes('Phone')) {
           break;
         }
       }
@@ -2515,34 +2533,35 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
 
     if (!ppResponse?.bankAccounts || ppResponse.bankAccounts.length === 0) {
       generatingUsers.delete(lockKey);
-
       const errorString = ppResponse?.errors?.join(" ").toLowerCase() || "";
 
-      if (
-        errorString.includes("reserved account") ||
-        errorString.includes("failed to create")
-      ) {
-        return res.status(400).json({
+      if (errorString.includes('kyc') ||
+          errorString.includes('bvn') ||
+          errorString.includes('nin') ||
+          errorString.includes('verification') ||
+          errorString.includes('reserved account') ||
+          errorString.includes('failed to create')) {
+
+        return res.status(200).json({
           success: false,
-          message: "Your account is still being provisioned. Please wait and try again.",
+          requireKyc: true,
+          message: 'BVN or NIN required, or account still provisioning. Please wait 30s and try again.',
           pp: ppResponse
         });
       }
 
       return res.status(400).json({
         success: false,
-        error: lastError || "Bank temporarily unavailable. Try again later."
+        error: lastError || 'Bank temporarily unavailable. Try again later.'
       });
     }
 
     const account = ppResponse.bankAccounts[0];
-
     if (!account?.accountNumber) {
       generatingUsers.delete(lockKey);
-
       return res.status(500).json({
         success: false,
-        error: "PaymentPoint returned no account details"
+        error: 'PaymentPoint returned no account details'
       });
     }
 
@@ -2553,19 +2572,22 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
         bank_name = $3,
         paymentmethod = 'paymentpoint',
         customer_id = $4,
+        bvn = COALESCE($5, bvn),
+        nin = COALESCE($6, nin),
         updated_at = NOW()
-       WHERE id = $5`,
+       WHERE id = $7`,
       [
         account.accountNumber,
         account.accountName,
         account.bankName,
         ppResponse.customer?.customer_id || null,
+        bvn || null,
+        nin || null,
         userId
       ]
     );
 
     generatingUsers.delete(lockKey);
-
     return res.status(200).json({
       success: true,
       account_number: account.accountNumber,
@@ -2575,25 +2597,24 @@ app.post("/api/wallet/create-dva", auth, async (req, res) => {
     });
 
   } catch (error) {
-    console.error("DVA Error:", error.message, error.stack);
-
+    console.error('DVA Error:', error.message, error.stack);
     generatingUsers.delete(lockKey);
 
-    if (
-      error.message.includes("Phone number") ||
-      error.message.includes("Email") ||
-      error.message.includes("PaymentPoint not configured") ||
-      error.message.includes("timeout")
-    ) {
+    if (error.message.includes('BVN must be') ||
+        error.message.includes('NIN must be') ||
+        error.message.includes('Phone number') ||
+        error.message.includes('Email') ||
+        error.message.includes('PaymentPoint not configured') ||
+        error.message.includes('timeout')) {
       return res.status(400).json({
         success: false,
         error: error.message
       });
     }
 
-    return res.status(500).json({
+    res.status(500).json({
       success: false,
-      error: error.message || "Failed to create virtual account. Please try again."
+      error: error.message || 'Failed to create virtual account. Please try again.'
     });
   }
 });
