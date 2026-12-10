@@ -2935,244 +2935,572 @@ app.get("/api/plans", auth, async (req, res) => {
   }
 });
 
-/* ================= BUY DATA - Multi-provider + BIOMETRIC + DANMALAMA + JJDATASUB ================= */
+/* ================= BUY DATA - MULTI-PROVIDER + DUPLICATE PROTECTION ================= */
+
 app.post("/api/buy-data", auth, buyDataLimiter, async (req, res) => {
   const client = await pool.connect();
+
+  let transactionOpen = false;
+
   try {
     const { plan_id, phone, pin } = req.body;
 
-    if (!plan_id ||!phone) {
-      return res.status(400).json({ message: "plan_id and phone are required" });
+    // 1. BASIC VALIDATION
+    if (!plan_id || !phone) {
+      return res.status(400).json({
+        success: false,
+        message: "plan_id and phone are required"
+      });
     }
+
     if (!/^\d{10,15}$/.test(String(phone))) {
-      return res.status(400).json({ message: "Invalid phone number. Use 11 digits like 08101234567" });
+      return res.status(400).json({
+        success: false,
+        message: "Invalid phone number. Use 11 digits like 08101234567"
+      });
     }
 
     await client.query("BEGIN");
-    const userRes = await client.query("SELECT * FROM users WHERE id=$1 FOR UPDATE", [req.user.id]);
+    transactionOpen = true;
+
+    // 2. LOCK USER ROW
+    const userRes = await client.query(
+      "SELECT * FROM users WHERE id=$1 FOR UPDATE",
+      [req.user.id]
+    );
+
     const user = userRes.rows[0];
+
     if (!user) {
       await client.query("ROLLBACK");
-      return res.status(404).json({ message: "User not found" });
+      transactionOpen = false;
+
+      return res.status(404).json({
+        success: false,
+        message: "User not found"
+      });
     }
 
-    if (pin!== 'biometric_verified') {
+    // 3. DUPLICATE PURCHASE PROTECTION
+    // Prevent the same user from purchasing the same plan
+    // for the same number again within 60 seconds.
+
+    const duplicateRes = await client.query(
+      `SELECT *
+       FROM transactions
+       WHERE user_id=$1
+         AND plan_id=$2
+         AND phone=$3
+         AND type='DATA'
+         AND status IN ('PENDING', 'SUCCESS')
+         AND created_at >= NOW() - INTERVAL '60 seconds'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [user.id, plan_id, String(phone)]
+    );
+
+    if (duplicateRes.rows.length > 0) {
+      const existing = duplicateRes.rows[0];
+
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+
+      console.warn(
+        "DUPLICATE DATA PURCHASE BLOCKED:",
+        {
+          user_id: user.id,
+          plan_id,
+          phone,
+          existing_reference: existing.reference
+        }
+      );
+
+      return res.status(200).json({
+        success: true,
+        duplicate: true,
+        message: "This purchase was already submitted. Please check your transaction history.",
+        reference: existing.reference,
+        status: existing.status,
+        balance: Number(user.wallet_balance),
+        balance_before: Number(existing.balance_before),
+        balance_after: Number(existing.balance_after),
+        phone: existing.phone,
+        network: existing.network,
+        plan_name: existing.plan_name,
+        amount: Number(existing.amount),
+        created_at: existing.created_at
+      });
+    }
+
+    // 4. TRANSACTION PIN / BIOMETRIC VERIFICATION
+    if (pin !== "biometric_verified") {
       if (!user.pin) {
         await client.query("ROLLBACK");
+        transactionOpen = false;
+
         return res.status(400).json({
+          success: false,
           message: "Transaction PIN not set. Please set your PIN in Profile first.",
           needPin: true
         });
       }
-      const validPin = await bcrypt.compare(String(pin), String(user.pin));
+
+      const validPin = await bcrypt.compare(
+        String(pin || ""),
+        String(user.pin)
+      );
+
       if (!validPin) {
         await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Invalid PIN" });
+        transactionOpen = false;
+
+        return res.status(400).json({
+          success: false,
+          message: "Invalid PIN"
+        });
       }
     }
 
-    const planRes = await client.query("SELECT * FROM plans WHERE id=$1 AND is_active=TRUE", [plan_id]);
+    // 5. GET ACTIVE PLAN
+    const planRes = await client.query(
+      "SELECT * FROM plans WHERE id=$1 AND is_active=TRUE",
+      [plan_id]
+    );
+
     if (!planRes.rows.length) {
       await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Plan not found or inactive" });
+      transactionOpen = false;
+
+      return res.status(400).json({
+        success: false,
+        message: "Plan not found or inactive"
+      });
     }
+
     const plan = planRes.rows[0];
 
-    if (plan.restricted && plan.company!== user.company) {
+    // 6. COMPANY RESTRICTION
+    if (plan.restricted && plan.company !== user.company) {
       await client.query("ROLLBACK");
-      return res.status(403).json({ message: "Plan restricted to company users" });
+      transactionOpen = false;
+
+      return res.status(403).json({
+        success: false,
+        message: "Plan restricted to company users"
+      });
     }
 
+    // 7. PROVIDER VALIDATION
     if (!plan.provider) {
       await client.query("ROLLBACK");
-      return res.status(400).json({ message: "Plan not configured with provider. Contact admin." });
+      transactionOpen = false;
+
+      return res.status(400).json({
+        success: false,
+        message: "Plan not configured with provider. Contact admin."
+      });
     }
 
-    // Provider-specific validation
     if (plan.provider === "subpadi") {
       if (!plan.api_plan_id) {
         await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Plan not configured with product_id. Contact admin." });
+        transactionOpen = false;
+
+        return res.status(400).json({
+          success: false,
+          message: "Plan not configured with product_id. Contact admin."
+        });
       }
     } else {
-      if (!plan.api_plan_id || plan.network_id === null || plan.network_id === undefined) {
+      if (
+        !plan.api_plan_id ||
+        plan.network_id === null ||
+        plan.network_id === undefined
+      ) {
         await client.query("ROLLBACK");
-        return res.status(400).json({ message: "Plan not configured with provider plan ID or network_id. Contact admin." });
+        transactionOpen = false;
+
+        return res.status(400).json({
+          success: false,
+          message: "Plan not configured with provider plan ID or network_id. Contact admin."
+        });
       }
 
       const netId = Number(plan.network_id);
+
       if (isNaN(netId) || netId < 1 || netId > 4) {
         await client.query("ROLLBACK");
+        transactionOpen = false;
+
         return res.status(400).json({
+          success: false,
           message: `Invalid network_id: ${plan.network_id}. Must be numeric 1-4`
         });
       }
     }
 
-    const tierRes = await client.query("SELECT 1 FROM top_users WHERE id=$1", [user.id]);
+    // 8. USER PRICING TIER
+    const tierRes = await client.query(
+      "SELECT 1 FROM top_users WHERE id=$1",
+      [user.id]
+    );
+
     const isTopUser = tierRes.rows.length > 0;
-    const price = isTopUser? (plan.top_price || plan.price) : plan.price;
+
+    const price = isTopUser
+      ? (plan.top_price || plan.price)
+      : plan.price;
+
     const balanceNum = Number(user.wallet_balance);
     const priceNum = Number(price);
     const cost = Number(plan.cost);
 
+    if (
+      !Number.isFinite(balanceNum) ||
+      !Number.isFinite(priceNum) ||
+      !Number.isFinite(cost) ||
+      priceNum <= 0 ||
+      cost < 0
+    ) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+
+      return res.status(400).json({
+        success: false,
+        message: "Invalid plan pricing. Contact admin."
+      });
+    }
+
+    // 9. CHECK WALLET BALANCE
     if (balanceNum < priceNum) {
       await client.query("ROLLBACK");
+      transactionOpen = false;
+
       return res.status(400).json({
+        success: false,
         message: `Insufficient balance. You have ₦${balanceNum.toFixed(2)}, this plan costs ₦${priceNum.toFixed(2)}`
       });
     }
 
-    const balanceBefore = Number(balanceNum);
-    const balanceAfterDeduct = Number(balanceBefore) - Number(priceNum); // DEDUCT FIRST
+    const balanceBefore = balanceNum;
+    const balanceAfterDeduct = balanceBefore - priceNum;
+
     const ref = "DATA-" + uuidv4();
 
-    // 1. DEBIT WALLET FIRST + INSERT PENDING TRANSACTION
-    await client.query("UPDATE users SET wallet_balance=$1::numeric, updated_at=NOW() WHERE id=$2", [balanceAfterDeduct, user.id]);
+    // 10. DEBIT WALLET + CREATE PENDING TRANSACTION
+    await client.query(
+      `UPDATE users
+       SET wallet_balance=$1::numeric,
+           updated_at=NOW()
+       WHERE id=$2`,
+      [balanceAfterDeduct, user.id]
+    );
 
     const txRes = await client.query(
-      `INSERT INTO transactions(user_id,plan_id,type,amount,cost,phone,network,reference,status,plan_name,provider,balance_before,balance_after)
-       VALUES($1,$2,'DATA',$3::numeric,$4::numeric,$5,$6,$7,'PENDING',$8,$9,$10::numeric,$11::numeric) RETURNING *`,
-      [user.id, plan.id, priceNum, cost, phone, plan.network, ref, plan.name, plan.provider, balanceBefore, balanceAfterDeduct]
+      `INSERT INTO transactions
+       (
+         user_id,
+         plan_id,
+         type,
+         amount,
+         cost,
+         phone,
+         network,
+         reference,
+         status,
+         plan_name,
+         provider,
+         balance_before,
+         balance_after
+       )
+       VALUES
+       (
+         $1,$2,'DATA',$3::numeric,$4::numeric,
+         $5,$6,$7,'PENDING',$8,$9,
+         $10::numeric,$11::numeric
+       )
+       RETURNING *`,
+      [
+        user.id,
+        plan.id,
+        priceNum,
+        cost,
+        String(phone),
+        plan.network,
+        ref,
+        plan.name,
+        plan.provider,
+        balanceBefore,
+        balanceAfterDeduct
+      ]
     );
-    const txId = txRes.rows[0].id;
-    await client.query("COMMIT");
 
-    // 2. CALL PROVIDER API - WAJEN TRANSACTION
+    const txId = txRes.rows[0].id;
+
+    await client.query("COMMIT");
+    transactionOpen = false;
+
+    // 11. CALL DATA PROVIDER
     let apiResponse = null;
-    let finalStatus = 'FAILED';
-    let responseMsg = 'Unknown error';
+    let finalStatus = "FAILED";
+    let responseMsg = "Unknown error";
 
     try {
       if (plan.provider === "maitama") {
-        apiResponse = await callMaitamaData(phone, plan.network_id, plan.api_plan_id, user.company);
+        apiResponse = await callMaitamaData(
+          phone,
+          plan.network_id,
+          plan.api_plan_id,
+          user.company
+        );
+
       } else if (plan.provider === "cheapdatahub") {
-        apiResponse = await callCheapDataHubData(phone, plan.network_id, plan.api_plan_id);
+        apiResponse = await callCheapDataHubData(
+          phone,
+          plan.network_id,
+          plan.api_plan_id
+        );
+
       } else if (plan.provider === "subpadi") {
-        apiResponse = await callSubPadiData(phone, plan.api_plan_id, user.company);
+        apiResponse = await callSubPadiData(
+          phone,
+          plan.api_plan_id,
+          user.company
+        );
+
       } else if (plan.provider === "arrahuz") {
-        apiResponse = await callArrahuzData(phone, plan.network_id, plan.api_plan_id, user.company);
-    } else if (plan.provider === "jjdatasub") {
-        apiResponse = await callJJDataSubData(phone, plan.network_id, plan.api_plan_id, user.company);
+        apiResponse = await callArrahuzData(
+          phone,
+          plan.network_id,
+          plan.api_plan_id,
+          user.company
+        );
+
+      } else if (plan.provider === "jjdatasub") {
+        apiResponse = await callJJDataSubData(
+          phone,
+          plan.network_id,
+          plan.api_plan_id,
+          user.company
+        );
+
       } else if (plan.provider === "alihsandatasub") {
-        apiResponse = await callAlihsanData(phone, plan.network_id, plan.api_plan_id, user.company);
-       } else if (plan.provider === "ayax") {
-  apiResponse = await callAyaxData(
-    phone,
-    plan.network,
-    plan.api_plan_id,
-    user.company
-  );
-}
-       else {
+        apiResponse = await callAlihsanData(
+          phone,
+          plan.network_id,
+          plan.api_plan_id,
+          user.company
+        );
+
+      } else if (plan.provider === "ayax") {
+        apiResponse = await callAyaxData(
+          phone,
+          plan.network,
+          plan.api_plan_id,
+          user.company
+        );
+
+      } else {
         throw new Error("Unknown provider");
       }
 
-      // Check success
-      if (apiResponse.status === 'success' || apiResponse.code === 200 || apiResponse.Status?.toLowerCase() === 'successful') {
-        finalStatus = 'SUCCESS';
-        responseMsg = 'Transaction successful';
-      } else if (apiResponse.status === 'pending' || apiResponse.Status?.toLowerCase() === 'pending') {
-        finalStatus = 'PENDING';
-        responseMsg = 'Transaction pending. Will be delivered shortly.';
+      // PROVIDER RESPONSE VALIDATION
+      const providerStatus = String(
+        apiResponse?.status || apiResponse?.Status || ""
+      ).toLowerCase();
+
+      if (
+        providerStatus === "success" ||
+        providerStatus === "successful" ||
+        apiResponse?.code === 200
+      ) {
+        finalStatus = "SUCCESS";
+        responseMsg = "Transaction successful";
+
+      } else if (providerStatus === "pending") {
+        finalStatus = "PENDING";
+        responseMsg = "Transaction pending. Will be delivered shortly.";
+
       } else {
-        finalStatus = 'FAILED';
-        responseMsg = apiResponse.message || apiResponse.api_response || 'Provider rejected transaction';
+        finalStatus = "FAILED";
+
+        responseMsg =
+          apiResponse?.message ||
+          apiResponse?.api_response ||
+          "Provider rejected transaction";
       }
+
     } catch (vtuErr) {
-      finalStatus = 'FAILED';
-      responseMsg = vtuErr.response?.data?.message || vtuErr.response?.data?.api_response || vtuErr.message || 'API timeout';
-      apiResponse = vtuErr.response?.data || { error: vtuErr.message };
+      finalStatus = "FAILED";
+
+      responseMsg =
+        vtuErr.response?.data?.message ||
+        vtuErr.response?.data?.api_response ||
+        vtuErr.message ||
+        "API timeout";
+
+      apiResponse =
+        vtuErr.response?.data ||
+        { error: vtuErr.message };
 
       if (vtuErr.response?.data?.errors) {
         const errs = vtuErr.response.data.errors;
-        if (errs.network) responseMsg = `Network error: ${errs.network[0]}`;
-        else if (errs.plan) responseMsg = `Plan error: ${errs.plan[0]}`;
-        else if (errs.mobile_number) responseMsg = `Phone error: ${errs.mobile_number[0]}`;
+
+        if (errs.network) {
+          responseMsg = `Network error: ${errs.network[0]}`;
+
+        } else if (errs.plan) {
+          responseMsg = `Plan error: ${errs.plan[0]}`;
+
+        } else if (errs.mobile_number) {
+          responseMsg = `Phone error: ${errs.mobile_number[0]}`;
+        }
       }
 
-      if (vtuErr.message === 'TIMEOUT_POSSIBLE_SUCCESS' || vtuErr.code === 'ECONNABORTED') {
-        finalStatus = 'PENDING';
-        responseMsg = 'Request submitted. Delivery pending.';
+      if (
+        vtuErr.message === "TIMEOUT_POSSIBLE_SUCCESS" ||
+        vtuErr.code === "ECONNABORTED"
+      ) {
+        finalStatus = "PENDING";
+        responseMsg = "Request submitted. Delivery pending.";
       }
     }
 
-    // 3. UPDATE TRANSACTION + HANDLE REFUND IF FAILED
+    // 12. UPDATE TRANSACTION AND HANDLE REFUND
     await client.query("BEGIN");
+    transactionOpen = true;
+
     let finalBalance = balanceAfterDeduct;
 
-    if (finalStatus === 'FAILED') {
-      // REFUND WALLET
-      finalBalance = Number(balanceBefore);
-      await client.query("UPDATE users SET wallet_balance=$1::numeric, updated_at=NOW() WHERE id=$2", [finalBalance, user.id]);
+    if (finalStatus === "FAILED") {
+      // REFUND FAILED PURCHASE
+      const refundRes = await client.query(
+        `UPDATE users
+         SET wallet_balance=wallet_balance + $1::numeric,
+             updated_at=NOW()
+         WHERE id=$2
+         RETURNING wallet_balance`,
+        [priceNum, user.id]
+      );
+
+      finalBalance = Number(refundRes.rows[0].wallet_balance);
     }
 
-    // ADMIN PROFIT ONLY ON SUCCESS
-    if (finalStatus === 'SUCCESS') {
+    // 13. ADMIN PROFIT ONLY ON SUCCESS
+    if (finalStatus === "SUCCESS") {
       const adminId = await getCompanyAdmin(user.company);
-      const profit = Number(priceNum) - Number(cost);
+
+      const profit = priceNum - cost;
+
       if (adminId && profit > 0) {
-        await client.query("UPDATE users SET admin_wallet = admin_wallet + $1::numeric, updated_at=NOW() WHERE id=$2", [profit, adminId]);
         await client.query(
-          `INSERT INTO profits(transaction_id,type,amount,reference,credited_to_user_id)
+          `UPDATE users
+           SET admin_wallet=admin_wallet + $1::numeric,
+               updated_at=NOW()
+           WHERE id=$2`,
+          [profit, adminId]
+        );
+
+        await client.query(
+          `INSERT INTO profits
+           (
+             transaction_id,
+             type,
+             amount,
+             reference,
+             credited_to_user_id
+           )
            VALUES($1,'sale',$2::numeric,$3,$4)`,
           [txId, profit, ref, adminId]
         );
       }
     }
 
-    await client.query(`
-      UPDATE transactions
-      SET status = $1, response_msg = $2, api_response = $3, updated_at = NOW(),
-          balance_after = $5::numeric
-      WHERE id = $4
-    `, [finalStatus, responseMsg, JSON.stringify(apiResponse), txId, Number(finalBalance)]);
+    // 14. SAVE FINAL TRANSACTION STATUS
+    await client.query(
+      `UPDATE transactions
+       SET status=$1,
+           response_msg=$2,
+           api_response=$3,
+           updated_at=NOW(),
+           balance_after=$5::numeric
+       WHERE id=$4`,
+      [
+        finalStatus,
+        responseMsg,
+        JSON.stringify(apiResponse),
+        txId,
+        finalBalance
+      ]
+    );
 
     await client.query("COMMIT");
+    transactionOpen = false;
 
+    // 15. UPDATE WALLET
     sendWalletUpdate(user.id, finalBalance);
 
-    // 4. RETURN RESPONSE
-    if (finalStatus === 'FAILED') {
+    // 16. FAILED TRANSACTION RESPONSE
+    if (finalStatus === "FAILED") {
       return res.status(400).json({
         success: false,
         message: responseMsg,
         reference: ref,
-        status: 'FAILED',
-        balance_before: Number(balanceBefore),
-        balance_after: Number(finalBalance),
-        phone: phone,
+        status: "FAILED",
+        balance_before: balanceBefore,
+        balance_after: finalBalance,
+        balance: finalBalance,
+        phone,
         network: plan.network,
         plan_name: plan.name,
-        amount: Number(priceNum),
+        amount: priceNum,
         created_at: new Date().toISOString()
       });
     }
 
-    await sendPushNotification(user.company, user.id, {
-      title: `${user.company.toUpperCase()} - Data Purchase`,
-      body: `Your ${plan.name} purchase for ${phone} was ${finalStatus.toLowerCase()}`,
-      url: '/dashboard.html'
-    });
+    // 17. PUSH NOTIFICATION
+    try {
+      await sendPushNotification(user.company, user.id, {
+        title: `${user.company.toUpperCase()} - Data Purchase`,
+        body: `Your ${plan.name} purchase for ${phone} was ${finalStatus.toLowerCase()}`,
+        url: "/dashboard.html"
+      });
+    } catch (pushError) {
+      console.error("DATA PURCHASE PUSH ERROR:", pushError.message);
+    }
 
-    res.json({
+    // 18. SUCCESS / PENDING RESPONSE
+    return res.json({
       success: true,
       reference: ref,
       status: finalStatus,
-      balance: Number(finalBalance),
-      balance_before: Number(balanceBefore),
-      balance_after: Number(finalBalance),
-      tier: isTopUser? 'top' : 'default',
-      phone: phone,
+      balance: finalBalance,
+      balance_before: balanceBefore,
+      balance_after: finalBalance,
+      tier: isTopUser ? "top" : "default",
+      phone,
       network: plan.network,
       plan_name: plan.name,
-      amount: Number(priceNum),
+      amount: priceNum,
       created_at: new Date().toISOString()
     });
+
   } catch (e) {
-    await client.query("ROLLBACK");
+    if (transactionOpen) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("BUY DATA ROLLBACK ERROR:", rollbackError.message);
+      }
+    }
+
     console.error("BUY DATA ERROR:", e);
-    res.status(500).json({ message: "Purchase failed. Try again later." });
+
+    return res.status(500).json({
+      success: false,
+      message: "Purchase failed. Check your transaction history before trying again."
+    });
+
   } finally {
     client.release();
   }
